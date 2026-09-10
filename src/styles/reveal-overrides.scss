@@ -151,3 +151,40 @@
   font-weight: 600;
   letter-spacing: 0.02em;
 }
+
+/*
+ * ESC 总览页的「当前页」高亮。
+ *
+ * reveal 自带的那条是 `outline: 10px solid var(--r-link-color)`，可 --r-link-color
+ * 只有 reveal 官方主题才定义 —— 插件用的是自己的样式表，这个变量根本不存在。
+ * var() 引用未定义变量又没有 fallback，整条声明在计算值阶段失效，outline 退回 none，
+ * 顺带把它前面那条 `:hover, .present` 的灰框也盖掉了。
+ * 于是总览里当前页压根没有框，屏幕上唯一看得见的框是鼠标 hover 的那个 ——
+ * 它跟着指针走，自然「不明显」又「和当前页对不上」。
+ *
+ * 这里把高亮接管过来：当前页蓝框，hover 只留一层淡灰，两者一眼能分开。
+ */
+.reveal.overview .slides {
+  /* hover 收细、调淡，别跟当前页抢眼 */
+  section:hover:not(.present) {
+    outline: 6px solid rgba(150, 150, 150, 0.35);
+    outline-offset: 10px;
+  }
+
+  /* 鼠标划过当前页时也保持蓝框，不被 hover 顶掉 */
+  section.present,
+  section.present:hover {
+    outline: 10px solid #2f81f7;
+    outline-offset: 10px;
+    /*
+     * outline-offset 留出的 10px 空隙填一层淡蓝：整圈看上去是 20px 宽的实心蓝带，
+     * 深底浅底都压得住。spread 刚好等于 offset+宽度，不会溢出到相邻页上去。
+     */
+    box-shadow: 0 0 0 20px rgba(47, 129, 247, 0.18);
+  }
+
+  /* 竖向组的外层 section 只是容器，reveal 已经关掉它的框，别让 hover 又给它加回来 */
+  section.stack:hover {
+    outline: none;
+  }
+}
