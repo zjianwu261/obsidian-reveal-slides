@@ -165,26 +165,35 @@
  * 这里把高亮接管过来：当前页蓝框，hover 只留一层淡灰，两者一眼能分开。
  */
 .reveal.overview .slides {
-  /* hover 收细、调淡，别跟当前页抢眼 */
-  section:hover:not(.present) {
+  /*
+   * hover 收细、调淡，别跟当前页抢眼。
+   * 排掉 .stack：它只是竖向组的容器，鼠标停在组里任何一张上，:hover 都会冒到它身上，
+   * 于是那一列顶上会凭空多出一个框。
+   */
+  section:hover:not(.present):not(.stack) {
     outline: 6px solid rgba(150, 150, 150, 0.35);
     outline-offset: 10px;
   }
 
-  /* 鼠标划过当前页时也保持蓝框，不被 hover 顶掉 */
-  section.present,
-  section.present:hover {
-    outline: 10px solid #2f81f7;
-    outline-offset: 10px;
+  /*
+   * 「当前页」只能有一个：当前那一列里的当前那一张。
+   *
+   * 不能直接写 section.present —— 有竖向组时 reveal 会给两个元素挂 .present：
+   * 外层 .stack 容器和组里当前那一张（见 reveal.js updateSlides）。stack 的盒子
+   * 在总览里落在这一列最上面那一格，于是「往上的那张」也跟着描了蓝框。
+   * reveal 本来用 `.slides>section.stack{outline:none}` 关掉了 stack 的框，但同权重
+   * 的规则谁后写谁赢，得从选择器上就把 stack 排除掉，别再去拼层叠顺序。
+   *
+   * 于是分两种：没有竖向组的普通页，和竖向组里当前那一张。
+   */
+  > section.present:not(.stack),
+  > section.present.stack > section.present {
+    outline: 12px solid #2f81f7;
+    outline-offset: 8px;
     /*
-     * outline-offset 留出的 10px 空隙填一层淡蓝：整圈看上去是 20px 宽的实心蓝带，
+     * outline-offset 留出的 8px 空隙填一层淡蓝：整圈看上去是 20px 宽的实心蓝带，
      * 深底浅底都压得住。spread 刚好等于 offset+宽度，不会溢出到相邻页上去。
      */
-    box-shadow: 0 0 0 20px rgba(47, 129, 247, 0.18);
-  }
-
-  /* 竖向组的外层 section 只是容器，reveal 已经关掉它的框，别让 hover 又给它加回来 */
-  section.stack:hover {
-    outline: none;
+    box-shadow: 0 0 0 20px rgba(47, 129, 247, 0.22);
   }
 }
