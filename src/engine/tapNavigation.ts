@@ -36,6 +36,13 @@ export interface TapOptions {
    * 中间的菜单照常呼得出来 —— 「重置缩放」就在那儿。
    */
   navigationSuspended?(): boolean;
+  /**
+   * ESC 总览是否开着。
+   * 开着的时候点在某一页上就是「进入这一页」——reveal 进总览时会给每个 section
+   * 挂上自己的 click 处理。这边再按三等分翻一页，两边一起开火：手指点中的那页
+   * 进去了，紧接着又被翻走一页，落在隔壁。所以总览里点在页面上就整个让开。
+   */
+  overviewActive?(): boolean;
 }
 
 const INTERACTIVE = 'a, button, input, select, textarea, video, audio, [contenteditable]';
@@ -45,6 +52,12 @@ const REVEAL_CHROME = '.controls, .progress, .slide-number, .speaker-notes';
 function isInteractive(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   return target.closest(`${INTERACTIVE}, ${REVEAL_CHROME}`) !== null;
+}
+
+/** 点是否落在某一页上（总览里这等于点了「进入这一页」的按钮） */
+function isSlide(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return target.closest('.slides section') !== null;
 }
 
 interface TapStart {
@@ -81,6 +94,9 @@ export function installTapNavigation(
     const moved = Math.hypot(event.clientX - began.x, event.clientY - began.y);
     if (moved > MOVE_TOLERANCE || now() - began.at > HOLD_LIMIT_MS) return;
     if (isInteractive(event.target)) return;
+    // 总览里点在页面上交给 reveal；点在页与页之间的空处不算，菜单还得呼得出来，
+    // 沉浸式下那是唯一的操作入口
+    if (options.overviewActive?.() && isSlide(event.target)) return;
 
     const zone = tapZone(event.clientX / (options.viewportWidth() || 1));
     if (zone === 'menu') {

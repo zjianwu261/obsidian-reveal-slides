@@ -283,6 +283,17 @@ async function render(): Promise<void> {
 
   const indices = deck?.getIndices() ?? { h: 0, v: 0, f: undefined };
 
+  /*
+   * ESC 总览开着的时候来了热更新：下面会把 .slides 的 innerHTML 整个换掉，而
+   * 「点一页进去」的 click 处理是 reveal 在进总览那一刻逐个挂到 <section> 上的
+   * （见 reveal 的 Overview.activate），换完新的 <section> 身上什么都没有 ——
+   * 总览还开着，点哪一页都没反应。背景层也一样：进总览时它被搬进 .slides，
+   * sync() 重建之后每页的背景卡片就没了。
+   * 所以换 DOM 前先退出总览，等这一轮渲染收尾了再原样进去。
+   */
+  const wasOverview = deck?.isOverview() === true;
+  if (wasOverview) deck?.toggleOverview(false);
+
   injectExtraCss(data);
   applyCanvasVariables(data);
   // 版面辅助线开关（设置项 showGridGuides），CSS 见 grid.scss 的 .rfo-guides
@@ -344,6 +355,7 @@ async function render(): Promise<void> {
       {
         viewportWidth: () => window.innerWidth,
         navigationSuspended: () => pinch?.zoomed === true,
+        overviewActive: () => instance.isOverview(),
       },
     );
   } else {
@@ -368,6 +380,9 @@ async function render(): Promise<void> {
   await hydrateMermaid();
   hydrateCharts();
   hydrateHtmlEmbeds();
+
+  // 重新进总览：排版量完再进，省得在缩略图那套 transform 底下量尺寸
+  if (wasOverview) deck?.toggleOverview(true);
 
   clearError();
 }

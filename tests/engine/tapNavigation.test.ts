@@ -26,6 +26,7 @@ describe('installTapNavigation', () => {
   };
   let clock: number;
   let zoomed: boolean;
+  let overview: boolean;
   let uninstall: () => void;
 
   beforeEach(() => {
@@ -33,10 +34,12 @@ describe('installTapNavigation', () => {
     actions = { next: vi.fn(), prev: vi.fn(), menu: vi.fn() };
     clock = 0;
     zoomed = false;
+    overview = false;
     uninstall = installTapNavigation(document, actions, {
       viewportWidth: () => VIEWPORT,
       now: () => clock,
       navigationSuspended: () => zoomed,
+      overviewActive: () => overview,
     });
   });
 
@@ -116,6 +119,38 @@ describe('installTapNavigation', () => {
 
     tap(800, arrow);
     expect(actions.next).not.toHaveBeenCalled();
+  });
+
+  /*
+   * 总览里点某一页 = 进入那一页，reveal 自己挂了 click 处理。
+   * 这边再翻一页，点中的那页会被立刻翻走，手指落点和最后停的位置对不上。
+   */
+  it('keeps out of the way when a slide is tapped in overview', () => {
+    const slides = document.createElement('div');
+    slides.className = 'slides';
+    const section = document.createElement('section');
+    slides.appendChild(section);
+    document.body.appendChild(slides);
+
+    overview = true;
+    tap(800, section);
+    tap(100, section);
+    tap(450, section);
+    expect(actions.next).not.toHaveBeenCalled();
+    expect(actions.prev).not.toHaveBeenCalled();
+    expect(actions.menu).not.toHaveBeenCalled();
+
+    // 总览关了还是照常翻页
+    overview = false;
+    tap(800, section);
+    expect(actions.next).toHaveBeenCalledOnce();
+  });
+
+  /* 页与页之间的空处不算点中某一页：沉浸式下菜单是唯一的操作入口，不能也一起关掉 */
+  it('still opens the menu when tapping the gap between slides in overview', () => {
+    overview = true;
+    tap(450);
+    expect(actions.menu).toHaveBeenCalledOnce();
   });
 
   it('stops listening once uninstalled', () => {
