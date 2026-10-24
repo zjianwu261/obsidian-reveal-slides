@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { DEFAULT_RATIO, clampPanelRatio, ratioFromHeight } from '../../src/views/panelLayout';
 
 /*
- * 拖分割线时高度要落在合理区间：太矮看不到回复，太高幻灯片就没地方了。
+ * 拖分割线时高度要落在合理区间：太矮看不到几个文件，太高幻灯片就没地方了。
  */
 describe('clampPanelRatio', () => {
   it('keeps a sensible ratio as it is', () => {
@@ -13,7 +13,7 @@ describe('clampPanelRatio', () => {
     expect(clampPanelRatio(0.95)).toBe(0.7);
   });
 
-  it('never squeezes the chat into a sliver', () => {
+  it('never squeezes the panel into a sliver', () => {
     expect(clampPanelRatio(0.02)).toBe(0.15);
   });
 

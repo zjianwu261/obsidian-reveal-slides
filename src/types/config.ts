@@ -1,5 +1,3 @@
-import type { AiProfile } from '../ai/profiles';
-
 export interface PluginSettings {
   // 画布
   size: string;                    // "16:9" | "4:3" | "21:9" | "1920x1080"
@@ -66,40 +64,15 @@ export interface PluginSettings {
   /** 反向：预览翻页时，编辑器光标自动移到该页在源码里的起始行 */
   syncSlide: boolean;
 
-  // AI 助手（预览面板下方的对话框，只改当前这一页）
-  /** 默认关闭：没配接口的人打开预览不该先看见半屏用不了的工作台 */
-  aiEnabled: boolean;
-  /**
-   * 存下来的几套接口（地址 + key + 模型）。一个不够用：便宜快的那个改文字挺好，
-   * 画图就明显不行；中转站上的 GPT / Claude 画得动，但每次改三个字段太烦。
-   */
-  aiProfiles: AiProfile[];
-  /** 现在用哪一套（AiProfile.id）；对不上就退回第一套 */
-  aiActiveProfile: string;
-
-  /** @deprecated 分档案之前的三个字段，只用来把老设置迁进 aiProfiles */
-  aiApiBase: string;
-  /** @deprecated 见 aiApiBase */
-  aiApiKey: string;
-  /** @deprecated 见 aiApiBase */
-  aiModel: string;
-  /** 等模型多久就不等了（秒）。画一张图要吐两三千 token，慢模型三分钟写不完 */
-  aiTimeoutSeconds: number;
-  /**
-   * AI 提示词文件（库内路径）。存在就用它，不存在就用插件内置的那份。
-   * 跟课程 CSS 一个思路：这套规矩是你的教学习惯，该由你改，不该藏在代码里。
-   */
-  aiPromptPath: string;
-  /**
-   * 配图描述提示词文件（库内路径）。规矩同上：存在就用它，不存在用内置那份。
-   * 跟对话框那份分开放 —— 一份管怎么改这一页的字，一份管怎么想这张图，
-   * 混在一个文件里改哪句都得先找半天。
-   */
-  aiFigurePromptPath: string;
-  /** 对话框占预览面板的比例（0~1），默认四六开 */
-  aiPanelRatio: number;
-  /** 配图用哪一套画风（ImageStyle.id） */
-  aiFigureStyle: string;
+  // Finder（预览面板下方的文件浏览器）
+  /** 默认关闭：打开预览先看见的应该是整屏幻灯片 */
+  finderEnabled: boolean;
+  /** Finder 占预览面板的比例（0~1） */
+  finderPanelRatio: number;
+  /** 上次停在的文件夹（系统绝对路径）；空着或已不存在就用笔记所在的文件夹 */
+  finderPath: string;
+  /** 按名字（文件夹在前）还是按修改时间（最新的在前） */
+  finderSort: 'name' | 'time';
   /**
    * 切换笔记时预览是否跟着换。
    * 默认关：预览钉在你让它预览的那一篇上，翻别的笔记查资料不会把它带跑；
@@ -144,15 +117,8 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   syncSlide: true,
   followActiveNote: false,
 
-  aiEnabled: false,
-  aiProfiles: [],
-  aiActiveProfile: '',
-  aiApiBase: 'https://api.deepseek.com/v1',
-  aiApiKey: '',
-  aiModel: 'deepseek-v4-flash',
-  aiTimeoutSeconds: 300,
-  aiPromptPath: 'Extra/RevealSlides/提示词.md',
-  aiFigurePromptPath: 'Extra/RevealSlides/配图提示词.md',
-  aiPanelRatio: 0.4,
-  aiFigureStyle: 'lecture',
+  finderEnabled: false,
+  finderPanelRatio: 0.4,
+  finderPath: '',
+  finderSort: 'name',
 };

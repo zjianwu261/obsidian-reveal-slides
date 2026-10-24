@@ -16,49 +16,15 @@ import { RevealEngine } from './engine/revealEngine';
 import { renderMarkdownToHtml } from './engine/renderEngine';
 import { exportPdf as runPdfExport } from './export/pdfExporter';
 import { debounce } from './utils/debounce';
-import { lineToPageIndex, pageIndexToPosition } from './engine/templateEngine';
+import { lineToPageIndex } from './engine/templateEngine';
 import {
   cssRefCandidates,
-  promptRefCandidates,
   sidecarCssCandidates,
   toVaultRelative,
   urlPathToNative,
 } from './utils/vaultPath';
 import { VIEW_TYPE_SLIDE_PREVIEW } from './constants';
-import { chat } from './ai/client';
-import { SYSTEM_PROMPT, buildUserMessage, collectClassNames, stripFence } from './ai/prompt';
-import { extractFrontmatter } from './processors/frontmatter';
-import { pageRange, replacePage } from './ai/pageSource';
-import {
-  extractAllSvgFigures,
-  extractSvgFigures,
-  figureDir,
-  figureFileName,
-} from './ai/figureAssets';
-import {
-  activeProfile,
-  imageProfile,
-  migrateProfiles,
-  profileProblem,
-  profilesOfKind,
-} from './ai/profiles';
-import { generateImage } from './ai/imageClient';
-import {
-  FIGURE_DESCRIBE_SYSTEM,
-  FIGURE_TRANSLATE_SYSTEM,
-  buildFigureDescribeRequest,
-  buildFigureTranslateRequest,
-  composeImagePrompt,
-  extractNotes,
-  extractTitle,
-  parseFigureTranslation,
-  shapeForBox,
-} from './ai/imagePrompt';
-import { placeFigure, readFigureBox } from './ai/figurePlacement';
-import type { AiProfile } from './ai/profiles';
-import { pageTitle } from './views/chatContext';
-import type { ChatContext } from './views/chatContext';
-import type { PageRange } from './ai/pageSource';
+import { extractAllSvgFigures, figureDir } from './utils/figureAssets';
 
 function createEmptyDeck(message = 'Empty'): SlideDeck {
   return {
@@ -103,9 +69,6 @@ export default class RevealPlugin extends Plugin {
    * 从而不会在页内打字时把光标拽回页首。
    */
   private syncedPage = -1;
-
-  /** 预览当前停在第几页 —— AI 对话框只改这一页 */
-  private currentPage = 0;
 
   async onload(): Promise<void> {
     // 装了新文件却没重载插件时，Obsidian 会一直跑旧代码而毫无迹象。
@@ -190,7 +153,6 @@ export default class RevealPlugin extends Plugin {
         const page = data.page;
         this.forEachPreview((view) => {
           if (!view.ownsWindow(event.source)) return;
-          this.setCurrentPage(page);
           this.syncCursorToPage(page);
         });
       }
@@ -222,21 +184,6 @@ export default class RevealPlugin extends Plugin {
 
   async loadSettings(): Promise<void> {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
-    // 从「一个接口」升上来的：把老的三个字段收成第一份档案，别让人重填一次 key
-    this.settings.aiProfiles = migrateProfiles(this.settings.aiProfiles, this.settings);
-    // 选中的那套可能已经被删了：现在就落回第一套，省得每处用的时候各自兜底
-    this.settings.aiActiveProfile = this.currentAiProfile()?.id ?? '';
-  }
-
-  /**
-   * 对话用哪一套。只在「对话」那几套里挑 —— 画图接口也在这个列表里，
-   * 但它不会写字：让它当上对话接口，每句话都会撞在同一堵墙上。
-   */
-  currentAiProfile(): AiProfile | null {
-    return activeProfile(
-      profilesOfKind(this.settings.aiProfiles, 'chat'),
-      this.settings.aiActiveProfile,
-    );
   }
 
   async saveSettings(): Promise<void> {
@@ -311,7 +258,6 @@ export default class RevealPlugin extends Plugin {
 
     const page = lineToPageIndex(this.deck, line);
     this.syncedPage = page;
-    this.setCurrentPage(page);
     if (this.server?.running) {
       this.server.gotoPage(page);
       return;
@@ -379,8 +325,8 @@ export default class RevealPlugin extends Plugin {
   /** 更新当前 deck 并推送到所有预览客户端 */
   updateDeck(deck: SlideDeck): void {
     this.deck = deck;
-    // 重渲染后页边界可能变了（加了一页、删了一段），状态栏跟着重算
-    this.forEachPreview((view) => view.refreshChatContext());
+    // 可能换了一篇笔记：Finder 里「当前笔记」那一行的高亮跟上
+    this.forEachPreview((view) => view.refreshFinder());
     if (this.server?.running) {
       this.server.setDeck(deck);
       return;
@@ -669,262 +615,13 @@ export default class RevealPlugin extends Plugin {
     this.syncPreviewActions();
   }
 
-  /**
-   * 对话框状态栏要显示的东西：改的是哪篇笔记的第几页、那一页叫什么。
-   * 页码与预览右上角显示的一致（h.v），免得两处对不上让人犯嘀咕。
-   */
-  currentChatContext(): ChatContext | null {
-    const file = this.lastMarkdownFile;
-    const page = this.deck.pages[this.currentPage];
-    if (!file || !page) return null;
-
-    const { h, v } = pageIndexToPosition(this.deck, this.currentPage);
-    return {
-      note: file.basename,
-      page: `${h + 1}.${v}`,
-      title: pageTitle(this.pageSourceCache),
-    };
-  }
-
-  /** 最近一次读到的当前页源码（状态栏取标题用，避免每次都读盘） */
-  private pageSourceCache = '';
-
-  /**
-   * 换页的唯一入口。
-   * 页码有三种改法：在预览里翻页、编辑器光标移到别页、重渲染后页数变了 ——
-   * 三条路都要把对话框顶上那条状态栏带上，否则它会一直显示你上一次看的页，
-   * 而你正对着另一页说「改这一页」。
-   */
-  private setCurrentPage(page: number): void {
-    this.currentPage = page;
-    void this.readCurrentPage().then(() => {
-      this.forEachPreview((view) => view.refreshChatContext());
-    });
-  }
-
-  /** 有没有可改的页面（对话框据此决定要不要发问） */
-  canEditCurrentPage(): boolean {
-    return this.lastMarkdownFile !== null && this.deck.pages.length > 0;
-  }
-
-  /** 预览正停在的那一页：源码 + 它在笔记里的行范围 */
-  private async readCurrentPage(): Promise<{ source: string; range: PageRange } | null> {
-    const file = this.lastMarkdownFile;
-    if (!file) return null;
-    const source = await this.app.vault.read(file);
-    const range = pageRange(source, this.deck, this.currentPage);
-    if (range) this.pageSourceCache = range.text;
-    return range ? { source, range } : null;
+  /** 预览正对着的那篇笔记（Finder 默认打开它所在的文件夹） */
+  get previewNote(): TFile | null {
+    return this.lastMarkdownFile;
   }
 
   /**
-   * 拿当前这一页问模型。只给它这一页的源码和课程 CSS 里的 class 名 ——
-   * 整篇几千行既贵又容易让它改错地方。
-   */
-  async askAboutCurrentPage(request: string): Promise<string> {
-    const current = await this.readCurrentPage();
-    if (!current) throw new Error('还没有可改的页面');
-
-    const profile = this.currentAiProfile();
-    const problem = profileProblem(profile);
-    if (problem || !profile) throw new Error(problem ?? '接口没配好');
-
-    const reply = await chat(
-      {
-        apiBase: profile.apiBase,
-        apiKey: profile.apiKey,
-        model: profile.model,
-        timeoutSeconds: this.settings.aiTimeoutSeconds,
-      },
-      [
-        { role: 'system', content: await this.loadSystemPrompt() },
-        {
-          role: 'user',
-          content: buildUserMessage({
-            pageSource: current.range.text,
-            classNames: collectClassNames(await this.loadedCssText()),
-            request,
-          }),
-        },
-      ],
-    );
-    return stripFence(reply);
-  }
-
-  /** 这一页的题目和讲稿：配图面板左边那一栏就摆这两样 */
-  async currentPageParts(): Promise<{ title: string; notes: string } | null> {
-    const current = await this.readCurrentPage();
-    if (!current) return null;
-    return {
-      title: extractTitle(current.range.text),
-      notes: extractNotes(current.range.text, this.settings.notesSeparator),
-    };
-  }
-
-  /**
-   * 第一步：读题目和讲稿，想出一段中文的画面描述。
-   *
-   * 产出中文而不是直接给英文提示词，是因为这段话要给你过目、给你改 ——
-   * 一张图要跑一分钟，跑完才发现构思不对太亏；而英文提示词改起来又别扭。
-   */
-  async describeFigureForCurrentPage(request = ''): Promise<string> {
-    const current = await this.readCurrentPage();
-    if (!current) throw new Error('还没有可改的页面');
-
-    return (
-      await this.askChat(
-        await this.loadFigurePrompt(),
-        [
-          buildFigureDescribeRequest({
-            pageSource: current.range.text,
-            request,
-            notesSeparator: this.settings.notesSeparator,
-          }),
-        ],
-      )
-    ).trim();
-  }
-
-  /**
-   * 第二步：按这段描述画，画完塞进这一页的 fig 格子，返回新的页面源码。
-   *
-   * 最终发给画图模型的提示词是三段：题目、画面描述、风格。
-   * 题目跟着描述一起过那道翻译（只翻不创作 —— 你删掉的东西不能被它偷偷加回去），
-   * 翻完由 composeImagePrompt 拼上风格。
-   */
-  async drawFigureFromDescription(description: string, styleId: string): Promise<string> {
-    const current = await this.readCurrentPage();
-    if (!current) throw new Error('还没有可改的页面');
-    if (!description.trim()) throw new Error('描述是空的，先生成或自己写一段');
-
-    const drawer = imageProfile(this.settings.aiProfiles);
-    if (!drawer) {
-      throw new Error('还没配画图接口：设置 → AI 助手 → 接口，加一套用途选「画图」的');
-    }
-    if (!drawer.apiBase || !drawer.apiKey) throw new Error(`「${drawer.name}」的地址或 key 还没填`);
-
-    const title = extractTitle(current.range.text);
-    const { theme, scene } = parseFigureTranslation(
-      await this.askChat(FIGURE_TRANSLATE_SYSTEM, [buildFigureTranslateRequest(title, description)]),
-      title,
-    );
-
-    // 画幅从你自己写的 <grid dim> 里拿。你排好的版，插件没有理由替你改
-    const box = readFigureBox(current.range.text);
-    const bytes = await generateImage(
-      { apiBase: drawer.apiBase, apiKey: drawer.apiKey, model: drawer.model },
-      composeImagePrompt(theme, scene, styleId),
-      shapeForBox(box?.w ?? 92, box?.h ?? 34),
-    );
-
-    const path = await this.saveImage(bytes);
-    // 链接只写文件名：Obsidian 按最短唯一路径解析，全路径又长又挡视线
-    return placeFigure(current.range.text, `![[${path.split('/').pop() ?? path}]]`);
-  }
-
-  /** 问一次对话模型（配图那两步都走这里，省得各写一遍配置检查） */
-  private async askChat(system: string, messages: string[], maxTokens?: number): Promise<string> {
-    const profile = this.currentAiProfile();
-    const problem = profileProblem(profile);
-    if (problem || !profile) throw new Error(problem ?? '接口没配好');
-
-    return chat(
-      {
-        apiBase: profile.apiBase,
-        apiKey: profile.apiKey,
-        model: profile.model,
-        timeoutSeconds: this.settings.aiTimeoutSeconds,
-      },
-      [
-        { role: 'system', content: system },
-        ...messages.map((content) => ({ role: 'user' as const, content })),
-      ],
-      maxTokens,
-    );
-  }
-
-  /** 图存成文件：命名跟手绘那条一样，同一页重画就覆盖同一张 */
-  private async saveImage(bytes: ArrayBuffer): Promise<string> {
-    const note = this.lastMarkdownFile;
-    if (!note) throw new Error('没有正在预览的笔记');
-
-    const context = this.currentChatContext();
-    const dir = figureDir(note.path);
-    const name = figureFileName(context?.page ?? '', context?.title ?? '', 0).replace(
-      /\.svg$/,
-      '.png',
-    );
-    const path = `${dir}${name}`;
-
-    await this.ensureFolder(path);
-    const existing = this.app.vault.getAbstractFileByPath(path);
-    if (existing instanceof TFile) await this.app.vault.modifyBinary(existing, bytes);
-    else await this.app.vault.createBinary(path, bytes);
-    return path;
-  }
-
-  /**
-   * 按一条固定要求改这一页，改完直接写回（命令面板那两条走这里）。
-   * 不再拿一段 markdown 问你要不要 —— 预览里就能看见，不满意 ⌘Z 撤销。
-   */
-  async rewriteCurrentPage(request: string): Promise<void> {
-    try {
-      new Notice('reveal-slide-for-obsidian: 想一想…');
-      await this.applyToCurrentPage(await this.askAboutCurrentPage(request));
-      new Notice('reveal-slide-for-obsidian: 改好了，不满意就 ⌘/Ctrl + Z 撤销');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      new Notice(`reveal-slide-for-obsidian: ${message}`);
-    }
-  }
-
-  /** 把这一页替换成新内容（只动这一页，分页符与别页原样保留） */
-  async applyToCurrentPage(markdown: string): Promise<void> {
-    const file = this.lastMarkdownFile;
-    if (!file) throw new Error('没有正在预览的笔记');
-
-    const current = await this.readCurrentPage();
-    if (!current) throw new Error('找不到这一页在源码里的位置');
-
-    const page = await this.saveFigures(markdown, file);
-    await this.app.vault.modify(file, replacePage(current.source, current.range, page));
-  }
-
-  /**
-   * 模型手绘的 ```svg 落盘成文件，正文里只留一行 ![[…]]。
-   *
-   * 几十上百行坐标留在笔记里，翻源码时得先跳过一屏尖括号才看得见讲稿；
-   * 写不进去（目录建不了、文件被占用）就退回原样 —— 图留在正文里总比丢了强。
-   */
-  private async saveFigures(markdown: string, note: TFile): Promise<string> {
-    const context = this.currentChatContext();
-    const { markdown: text, figures } = extractSvgFigures(markdown, {
-      dir: figureDir(note.path),
-      page: context?.page ?? '',
-      title: context?.title ?? '',
-    });
-    if (figures.length === 0) return markdown;
-
-    try {
-      for (const figure of figures) {
-        await this.ensureFolder(figure.path);
-        const existing = this.app.vault.getAbstractFileByPath(figure.path);
-        // 同一页重画就覆盖同一个文件，不在 assets 里堆没人认领的图
-        if (existing instanceof TFile) await this.app.vault.modify(existing, figure.svg);
-        else await this.app.vault.create(figure.path, figure.svg);
-      }
-    } catch (error) {
-      console.error('[reveal-slide-for-obsidian] figure save failed', error);
-      new Notice('reveal-slide-for-obsidian: 图没能存成文件，这次留在正文里了');
-      return markdown;
-    }
-
-    new Notice(`reveal-slide-for-obsidian: 图已存到 ${figureDir(note.path)}`);
-    return text;
-  }
-
-  /**
-   * 把当前笔记里已经写着的 ```svg 一次性搬成文件（早先手写的、AI 早先塞进去的）。
+   * 把当前笔记里已经写着的 ```svg 一次性搬成文件（早先手写的、从别处粘进来的）。
    * 落盘那条路只管新写进去的图，老的得有个地方一并收拾。
    */
   async extractSvgFiguresFromActiveNote(): Promise<void> {
@@ -968,106 +665,11 @@ export default class RevealPlugin extends Plugin {
     }
   }
 
-  /**
-   * 系统提示词，按这个顺序找第一份有内容的：
-   *   1. 本篇 frontmatter 的 `prompt:` —— 这一章的规矩由这一章自己说了算
-   *   2. 设置里的提示词文件 —— 全库通用的那份
-   *   3. 插件内置的那份
-   *
-   * 每次发问都现读 —— 你在旁边改完提示词，下一句话就按新规矩来，不用重载插件。
-   */
-  private async loadSystemPrompt(): Promise<string> {
-    for (const file of [await this.notePromptFile(), this.promptFileFromSettings()]) {
-      if (!file) continue;
-      const body = extractFrontmatter(await this.app.vault.cachedRead(file)).body.trim();
-      if (body) return body;
-    }
-    return SYSTEM_PROMPT;
-  }
-
-  /**
-   * 本篇 frontmatter 里 `prompt:` 指的文件。写法与 `css:` 一致
-   * （可省扩展名、可 wikilink、相对本篇优先），只是提示词一定是 .md。
-   *
-   * 路径写错了要吭一声：静默退回全库那份，你会对着没生效的提示词干瞪眼。
-   */
-  private async notePromptFile(): Promise<TFile | null> {
-    const note = this.lastMarkdownFile;
-    if (!note) return null;
-
-    const ref = extractFrontmatter(await this.app.vault.cachedRead(note)).frontmatter.prompt;
-    if (typeof ref !== 'string' || !ref.trim()) return null;
-
-    const file = this.findFirstFile(promptRefCandidates(ref, note.path));
-    if (file) return file;
-
-    const linked = this.app.metadataCache.getFirstLinkpathDest(
-      ref.trim().replace(/^\[\[/, '').replace(/\]\]$/, ''),
-      note.path,
-    );
-    if (!linked) new Notice(`reveal-slide-for-obsidian: 找不到 prompt: ${ref}，用的是全库那份`);
-    return linked;
-  }
-
-  private promptFileFromSettings(): TFile | null {
-    const file = this.app.vault.getAbstractFileByPath(this.settings.aiPromptPath);
-    return file instanceof TFile ? file : null;
-  }
-
-  /**
-   * 配图那一步（题目 + 讲稿 → 一段画面描述）的提示词，规矩跟对话框那份一样：
-   * 设置里指的文件存在就用它，不在就用内置的那份，每次都现读 ——
-   * 你在旁边改完，下一次「想一段描述」就照新的来。
-   *
-   * 少一层本篇 frontmatter 的 `prompt:`：那一层是给「这一章的版式规矩」用的，
-   * 而怎么把讲稿想成一幅画整门课是一套，没有哪一篇要单独换。
-   */
-  private async loadFigurePrompt(): Promise<string> {
-    const file = this.app.vault.getAbstractFileByPath(this.settings.aiFigurePromptPath);
-    if (!(file instanceof TFile)) return FIGURE_DESCRIBE_SYSTEM;
-    const body = extractFrontmatter(await this.app.vault.cachedRead(file)).body.trim();
-    return body || FIGURE_DESCRIBE_SYSTEM;
-  }
-
-  /** 对话框那份提示词 */
-  openAiPrompt(): Promise<void> {
-    return this.openPromptFile(this.settings.aiPromptPath, SYSTEM_PROMPT);
-  }
-
-  /** 配图那份提示词 */
-  openAiFigurePrompt(): Promise<void> {
-    return this.openPromptFile(this.settings.aiFigurePromptPath, FIGURE_DESCRIBE_SYSTEM);
-  }
-
-  /**
-   * 打开提示词文件；没有就先把内置的那份写进去 ——
-   * 面对空文件没人知道该写什么，给一份能跑的当起点才改得动。
-   */
-  private async openPromptFile(path: string, builtin: string): Promise<void> {
-    let file = this.app.vault.getAbstractFileByPath(path);
-
-    if (!(file instanceof TFile)) {
-      await this.ensureFolder(path);
-      file = await this.app.vault.create(path, builtin + '\n');
-      new Notice(`reveal-slide-for-obsidian: 已创建 ${path}，内容是插件内置的那份，改它即可`);
-    }
-
-    await this.app.workspace.getLeaf('split', 'vertical').openFile(file as TFile);
-  }
-
-  /** 本篇生效的全部课程 CSS（用于告诉模型有哪些 class 可用） */
-  private async loadedCssText(): Promise<string> {
-    const parts = [this.deck.cssVariables ?? ''];
-    for (const path of this.loadedCssPaths) {
-      const file = this.app.vault.getAbstractFileByPath(path);
-      if (file instanceof TFile) parts.push(cssFromFile(path, await this.app.vault.cachedRead(file)));
-    }
-    return parts.join('\n');
-  }
-
-  /** 设置里开/关了 AI 助手：各预览面板当场建出或撤掉工作台 */
-  syncAiPanels(): void {
-    this.forEachPreview((view) => view.syncChatPanel());
+  /** 开/关 Finder（设置页、命令面板都走这里）：各预览面板当场建出或撤掉 */
+  async setFinderEnabled(value: boolean): Promise<void> {
+    this.settings.finderEnabled = value;
+    await this.saveSettings();
+    this.forEachPreview((view) => view.syncFinderPanel());
   }
 
   /** 同步各预览面板工具栏按钮的状态（不重载 iframe） */
@@ -1104,7 +706,7 @@ export default class RevealPlugin extends Plugin {
     runPdfExport(this);
   }
 
-  /** 导出独立 HTML：先重跑管线确保 deck 最新，再打包单文件导出 */
+  /** 导出独立 HTML：先重跑管线确保 deck 最新，再打包到以笔记名命名的文件夹 */
   async exportHtml(): Promise<void> {
     // htmlExporter 顶层 import 了 fs / path，移动端一求值就抛。
     // 先挡在动态 import 之前 —— 否则这里 reject 出去没人接，用户什么也看不到。
@@ -1115,7 +717,7 @@ export default class RevealPlugin extends Plugin {
     await this.renderActiveFile();
     try {
       const { exportHtml: runHtmlExport } = await import('./export/htmlExporter');
-      await runHtmlExport(this);
+      await runHtmlExport(this, this.lastMarkdownFile?.basename);
     } catch (err) {
       console.error('[reveal-slide-for-obsidian] html export failed', err);
       new Notice(`reveal-slide-for-obsidian: HTML export failed - ${String(err)}`);

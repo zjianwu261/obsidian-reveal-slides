@@ -4,7 +4,7 @@ import {
   extractSvgFigures,
   figureDir,
   figureFileName,
-} from '../../src/ai/figureAssets';
+} from '../../src/utils/figureAssets';
 
 const OPTIONS = { dir: '理论课/assets/第4章/', page: '2.4', title: '自增和自减运算符' };
 

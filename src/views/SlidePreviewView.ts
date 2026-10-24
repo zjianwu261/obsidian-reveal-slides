@@ -1,10 +1,9 @@
-import { ItemView, Notice } from 'obsidian';
+import { FileSystemAdapter, ItemView, Notice, Platform } from 'obsidian';
 import type { Menu } from 'obsidian';
 import type { WorkspaceLeaf } from 'obsidian';
 import type RevealPlugin from '../main';
-import { imageProfile, profilesOfKind } from '../ai/profiles';
 import { createInlinePreviewUrl } from '../preview/inlinePreview';
-import { ChatPanel } from './ChatPanel';
+import type { FinderPanel } from './FinderPanel';
 import { VIEW_TYPE_SLIDE_PREVIEW } from '../constants';
 import {
   ScreenWakeLock,
@@ -25,15 +24,17 @@ export class SlidePreviewView extends ItemView {
   private exitImmersiveButton: HTMLElement | null = null;
   /** 轻点屏幕中间呼出的菜单栏 */
   private menuBar: HTMLElement | null = null;
-  /** 面板下方的 AI 对话框（画布是 16:9，竖长面板里本来就剩半屏） */
-  private chat: ChatPanel | null = null;
+  /** 面板下方的 Finder（画布是 16:9，竖长面板里本来就剩半屏） */
+  private finder: FinderPanel | null = null;
+  /** Finder 正在动态加载：这期间再调一次 syncFinderPanel 不能建出第二个 */
+  private finderLoading = false;
   private menuGuidesButton: HTMLElement | null = null;
   private wakeLock = new ScreenWakeLock();
   /** 内联模式（无服务器）下的 blob URL 释放函数 */
   private revokeInlineUrl: (() => void) | null = null;
   /** 内联页面是否已就绪（收到 rfo-ready 后才能推 deck） */
   private inlineReady = false;
-  /** contentEl，开关工作台时要用它当父节点 */
+  /** contentEl，开关 Finder 时要用它当父节点 */
   private container: HTMLElement | null = null;
 
   constructor(
@@ -88,7 +89,7 @@ export class SlidePreviewView extends ItemView {
     this.buildMenuBar(container);
 
     this.container = container;
-    this.syncChatPanel();
+    this.syncFinderPanel();
 
     // 标题栏按钮，从左到右：沉浸式 / 刷新 / 辅助线 / 导出 PDF / 导出 HTML / 导出 PPTX
     this.immersiveAction = this.addAction('expand', 'Immersive preview', () => {
@@ -151,64 +152,77 @@ export class SlidePreviewView extends ItemView {
 
 
   /**
-   * 配图工作台建了还是不建 —— 跟着设置里那个开关走。
+   * Finder 建了还是不建 —— 跟着设置里那个开关走。
    *
-   * 默认关着：没配接口的人打开预览，看见的应该是整屏幻灯片，
-   * 而不是半屏点不动的工作台。
-   *
+   * 默认关着：打开预览先看见的应该是整屏幻灯片。
    * 设置页改完立刻调这里，不用关掉预览再开一次：一个要重启才生效的开关，
    * 用的人会以为它坏了。
    */
-  syncChatPanel(): void {
+  syncFinderPanel(): void {
     const container = this.container;
     if (!container) return;
 
-    if (!this.plugin.settings.aiEnabled) {
-      this.chat?.destroy();
-      this.chat = null;
+    if (!this.plugin.settings.finderEnabled) {
+      this.finder?.destroy();
+      this.finder = null;
       return;
     }
-    if (this.chat) return;
+    if (this.finder || this.finderLoading) return;
 
-    this.chat = new ChatPanel(
-      container,
-      {
-        context: () => this.plugin.currentChatContext(),
-        figure: {
-          parts: () => this.plugin.currentPageParts(),
-          describe: (request) => this.plugin.describeFigureForCurrentPage(request),
-          draw: (description, styleId) =>
-            this.plugin.drawFigureFromDescription(description, styleId),
-          apply: (markdown) => this.plugin.applyToCurrentPage(markdown),
-          onStyleChange: (id) => {
-            this.plugin.settings.aiFigureStyle = id;
-            void this.plugin.saveSettings();
+    // 看的是系统里的真实文件夹，要 Node 的 fs —— 移动端没有
+    const adapter = this.app.vault.adapter;
+    if (!Platform.isDesktopApp || !(adapter instanceof FileSystemAdapter)) {
+      new Notice('reveal-slide-for-obsidian: Finder needs the desktop app');
+      return;
+    }
+
+    this.finderLoading = true;
+    // FinderPanel 顶层就 import 了 fs / electron，只能动态加载，否则移动端一打开预览就抛
+    void import('./FinderPanel')
+      .then(({ FinderPanel }) => {
+        // 加载这一会儿里面板关了、或者开关又被关掉了
+        if (this.container !== container || !this.plugin.settings.finderEnabled) return;
+        this.finder = new FinderPanel(
+          this.app,
+          container,
+          {
+            note: () => this.plugin.previewNote,
+            onNavigate: (path) => {
+              this.plugin.settings.finderPath = path;
+              void this.plugin.saveSettings();
+            },
+            onResize: (ratio) => {
+              this.plugin.settings.finderPanelRatio = ratio;
+              void this.plugin.saveSettings();
+            },
+            onSortChange: (sort) => {
+              this.plugin.settings.finderSort = sort;
+              void this.plugin.saveSettings();
+            },
+            onClose: () => {
+              void this.plugin.setFinderEnabled(false);
+            },
           },
-        },
-        onResize: (ratio) => {
-          this.plugin.settings.aiPanelRatio = ratio;
-          void this.plugin.saveSettings();
-        },
-        // 只列对话那几套：画图接口不是拿来在这儿切的
-        profiles: () => profilesOfKind(this.plugin.settings.aiProfiles, 'chat'),
-        activeProfile: () => this.plugin.currentAiProfile()?.id ?? '',
-        onProfileChange: (id) => {
-          this.plugin.settings.aiActiveProfile = id;
-          void this.plugin.saveSettings();
-        },
-        chatModel: () => this.plugin.currentAiProfile()?.model ?? '',
-        imageModel: () => imageProfile(this.plugin.settings.aiProfiles)?.model ?? '',
-      },
-      this.plugin.settings.aiPanelRatio,
-      this.plugin.settings.aiFigureStyle,
-    );
-    // 沉浸式下建出来的（讲课当中去设置里开了它）不该挡住幻灯片
-    this.chat.setVisible(!isImmersive(document.body));
+          adapter.getBasePath(),
+          this.plugin.settings.finderPanelRatio,
+          this.plugin.settings.finderPath,
+          this.plugin.settings.finderSort,
+        );
+        // 沉浸式下建出来的（讲课当中用命令开了它）不该挡住幻灯片
+        this.finder.setVisible(!isImmersive(document.body));
+      })
+      .catch((err) => {
+        console.error('[reveal-slide-for-obsidian] finder failed', err);
+        new Notice(`reveal-slide-for-obsidian: could not open Finder - ${String(err)}`);
+      })
+      .finally(() => {
+        this.finderLoading = false;
+      });
   }
 
-  /** 预览翻到别的页 / 换了笔记：状态栏跟上 */
-  refreshChatContext(): void {
-    this.chat?.refreshContext();
+  /** 预览换了笔记：Finder 里「当前笔记」的高亮跟上 */
+  refreshFinder(): void {
+    this.finder?.refresh();
   }
 
   /** 中间那一竖条被点了（消息由 iframe 发回宿主，见 tapNavigation） */
@@ -235,7 +249,7 @@ export class SlidePreviewView extends ItemView {
 
   setImmersiveMode(on: boolean): void {
     setImmersive(document.body, on);
-    this.chat?.setVisible(!on);
+    this.finder?.setVisible(!on);
     this.syncActions();
 
     // 讲课时屏幕别自己暗下去。拿不到锁（平台不支持/被拒）不影响预览，见 ScreenWakeLock
@@ -402,8 +416,8 @@ export class SlidePreviewView extends ItemView {
     this.exitImmersiveButton = null;
     this.menuBar = null;
     this.menuGuidesButton = null;
-    this.chat?.destroy();
-    this.chat = null;
+    this.finder?.destroy();
+    this.finder = null;
     this.container = null;
   }
 }

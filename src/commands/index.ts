@@ -1,6 +1,5 @@
 import type RevealPlugin from '../main';
 import { toggleSvgFold } from '../editor/svgFold';
-import { PAGE_COMMANDS } from '../ai/pageCommands';
 
 export function registerCommands(plugin: RevealPlugin): void {
   plugin.addCommand({
@@ -46,30 +45,12 @@ export function registerCommands(plugin: RevealPlugin): void {
   });
 
   plugin.addCommand({
-    id: 'open-ai-prompt',
-    name: 'Open AI Prompt',
+    id: 'toggle-finder',
+    name: 'Toggle Finder',
     callback: () => {
-      void plugin.openAiPrompt();
+      void plugin.setFinderEnabled(!plugin.settings.finderEnabled);
     },
   });
-
-  plugin.addCommand({
-    id: 'open-ai-figure-prompt',
-    name: 'Open Figure Prompt',
-    callback: () => {
-      void plugin.openAiFigurePrompt();
-    },
-  });
-
-  for (const command of PAGE_COMMANDS) {
-    plugin.addCommand({
-      id: command.id,
-      name: command.name,
-      callback: () => {
-        void plugin.rewriteCurrentPage(command.text);
-      },
-    });
-  }
 
   plugin.addCommand({
     id: 'extract-svg-figures',
