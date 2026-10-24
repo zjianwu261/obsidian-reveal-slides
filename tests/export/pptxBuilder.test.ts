@@ -311,3 +311,33 @@ describe('end to end: HTML → pptx package', () => {
     expect(Math.max(...offsets)).toBeGreaterThan(12192000 / 2);
   });
 });
+
+describe('buildPptx measured styling', () => {
+  const slide = (shapes: PptxShape[]): string =>
+    partMap(deck({ slides: [{ shapes, notes: [] }] })).get('ppt/slides/slide1.xml') ?? '';
+
+  it('writes rounded corners as a roundRect adjustment', () => {
+    const xml = slide([{ kind: 'shape', box: { x: 0, y: 0, w: 1000, h: 100 }, fill: '064FA1', geometry: 'roundRect', radius: 10 }]);
+    expect(xml).toContain('prst="roundRect"');
+    expect(xml).toContain('<a:gd name="adj" fmla="val 10000"/>');
+  });
+
+  it('writes translucency, letter spacing and exact line height', () => {
+    const shape = textShape('校训');
+    shape.paragraphs[0] = { ...shape.paragraphs[0], lineHeight: 1.5, runs: [{ text: '校训', size: 1, alpha: 0.45, spacing: 0.1 }] };
+    shape.wrap = false;
+    const xml = slide([shape]);
+    expect(xml).toContain('<a:alpha val="45000"/>');
+    expect(xml).toMatch(/spc="\d+"/);
+    expect(xml).toMatch(/<a:lnSpc><a:spcPts val="\d+"\/><\/a:lnSpc>/);
+    expect(xml).toContain('wrap="none"');
+  });
+
+  it('honours bullets switched off by CSS', () => {
+    const shape = textShape('目录');
+    shape.paragraphs[0] = { ...shape.paragraphs[0], indent: 0, bullet: { kind: 'none' } };
+    const xml = slide([shape]);
+    expect(xml).toContain('<a:buNone/>');
+    expect(xml).not.toContain('buChar');
+  });
+});

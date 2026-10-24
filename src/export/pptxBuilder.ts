@@ -185,6 +185,12 @@ function coreProps(title: string): string {
   );
 }
 
+/** 颜色，带不透明度时加一层 <a:alpha>（十万分之一） */
+function srgb(color: string, alpha?: number): string {
+  if (alpha === undefined || alpha >= 0.999) return `<a:srgbClr val="${color}"/>`;
+  return `<a:srgbClr val="${color}"><a:alpha val="${Math.round(Math.max(0, alpha) * 100000)}"/></a:srgbClr>`;
+}
+
 /** 生成上下文：坐标换算 + 媒体关系表 */
 class SlideWriter {
   private shapeId = 1;
@@ -213,6 +219,11 @@ class SlideWriter {
       ((em * scale * this.rootFontSize * this.emuPerPx) / EMU_PER_POINT) * 100,
     );
     return Math.min(Math.max(hundredths, 100), 400000);
+  }
+
+  /** 相对根字号的倍率 → 磅 */
+  points(em: number, scale = 1): number {
+    return (em * scale * this.rootFontSize * this.emuPerPx) / EMU_PER_POINT;
   }
 
   /** 取（必要时新建）某个媒体在本页的关系 ID */
@@ -257,10 +268,12 @@ class SlideWriter {
       run.italic ? 'i="1"' : '',
       run.underline ? 'u="sng"' : '',
       run.strike ? 'strike="sngStrike"' : '',
+      // 字距：百分之一磅
+      run.spacing ? `spc="${Math.round(this.points(run.spacing, scale) * 100)}"` : '',
       'dirty="0"',
     ].filter(Boolean);
 
-    rPr.push(`<a:solidFill><a:srgbClr val="${run.color ?? DEFAULT_TEXT_COLOR}"/></a:solidFill>`);
+    rPr.push(`<a:solidFill>${srgb(run.color ?? DEFAULT_TEXT_COLOR, run.alpha)}</a:solidFill>`);
     if (run.mono || mono) {
       rPr.push(`<a:latin typeface="${MONO_FONT}"/><a:ea typeface="${MONO_FONT}"/>`);
     }
@@ -289,8 +302,15 @@ class SlideWriter {
     const attrs: string[] = [];
     const props: string[] = [];
 
-    // 列表：悬挂缩进 + 项目符号；引用块借用同一套缩进，但不加符号
-    if (para.indent >= 0) {
+    // 列表：悬挂缩进 + 项目符号；引用块借用同一套缩进，但不加符号。
+    // 量过版面的（带 bullet）框已经摆在内容盒上、往左扩了一格，只悬挂一格，不按层级再缩
+    const bullet = para.bullet;
+    if (bullet) {
+      if (bullet.kind !== 'none') {
+        const step = Math.round(font * 1.2);
+        attrs.push(`marL="${step}"`, `indent="${-step}"`);
+      }
+    } else if (para.indent >= 0) {
       const step = Math.round(font * 1.2);
       attrs.push(`marL="${step * (para.indent + 1)}"`, `indent="${-step}"`);
       attrs.push(`lvl="${Math.min(para.indent, 8)}"`);
@@ -299,11 +319,24 @@ class SlideWriter {
     }
     if (para.align) attrs.push(`algn="${para.align}"`);
 
-    props.push(`<a:lnSpc><a:spcPct val="${lineSpacing}"/></a:lnSpc>`);
+    // 量出来的行高照抄成固定行距：一行一行跟预览对齐；没有就按比例
+    props.push(
+      para.lineHeight
+        ? `<a:lnSpc><a:spcPts val="${Math.round(this.points(para.lineHeight, scale) * 100)}"/></a:lnSpc>`
+        : `<a:lnSpc><a:spcPct val="${lineSpacing}"/></a:lnSpc>`,
+    );
     if (para.spaceBefore) {
       props.push(`<a:spcBef><a:spcPts val="${Math.round((para.spaceBefore * font * 100) / EMU_PER_POINT)}"/></a:spcBef>`);
     }
-    if (para.indent >= 0) {
+    if (bullet) {
+      props.push(
+        bullet.kind === 'none'
+          ? '<a:buNone/>'
+          : bullet.kind === 'num'
+            ? `<a:buFont typeface="+mj-lt"/><a:buAutoNum type="${bullet.type}" startAt="${bullet.start}"/>`
+            : `<a:buFont typeface="Arial" pitchFamily="34" charset="0"/><a:buChar char="${xmlEscape(bullet.char)}"/>`,
+      );
+    } else if (para.indent >= 0) {
       props.push(
         para.ordered
           ? '<a:buFont typeface="+mj-lt"/><a:buAutoNum type="arabicPeriod"/>'
@@ -323,8 +356,10 @@ class SlideWriter {
       ? `<a:solidFill><a:srgbClr val="${shape.fill}"/></a:solidFill>`
       : '<a:noFill/>';
     const scale = shape.fontScale ?? 1;
-    // 有底色时给点内边距，文字不至于贴着边框（字缩了内边距也跟着缩）
-    const inset = shape.fill ? Math.round(this.rootFontSize * 0.4 * scale * this.emuPerPx) : 0;
+    // 有底色时给点内边距，文字不至于贴着边框（字缩了内边距也跟着缩）；
+    // 量出来的框就是内容盒，不再留
+    const inset =
+      shape.fill && !shape.tight ? Math.round(this.rootFontSize * 0.4 * scale * this.emuPerPx) : 0;
     const body = shape.paragraphs
       .map((para) => this.paragraph(para, shape.mono ?? false, scale))
       .join('');
@@ -334,7 +369,7 @@ class SlideWriter {
       `<p:cNvPr id="${id}" name="TextBox ${id}"/><p:cNvSpPr txBox="1"/><p:nvPr/>` +
       `</p:nvSpPr><p:spPr>${this.xfrm(shape.box)}` +
       `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${fill}</p:spPr>` +
-      `<p:txBody><a:bodyPr wrap="square" lIns="${inset}" tIns="${inset}" rIns="${inset}" bIns="${inset}"` +
+      `<p:txBody><a:bodyPr wrap="${shape.wrap === false ? 'none' : 'square'}" lIns="${inset}" tIns="${inset}" rIns="${inset}" bIns="${inset}"` +
       // 字号已经缩过了，normAutofit 只留给 PowerPoint 里继续加字时接着缩
       ` anchor="${shape.anchor}"><a:normAutofit/></a:bodyPr><a:lstStyle/>${body}</p:txBody></p:sp>`
     );
@@ -410,14 +445,18 @@ class SlideWriter {
 
   private plainShape(shape: Extract<PptxShape, { kind: 'shape' }>): string {
     const id = this.nextId();
-    const fill = shape.fill
-      ? `<a:solidFill><a:srgbClr val="${shape.fill}"/></a:solidFill>`
-      : '<a:noFill/>';
+    const fill = shape.fill ? `<a:solidFill>${srgb(shape.fill, shape.alpha)}</a:solidFill>` : '<a:noFill/>';
+    // roundRect 的圆角是「短边的几分之几」（十万分之一），把像素圆角换过去
+    const short = Math.min(shape.box.w, shape.box.h);
+    const avLst =
+      shape.geometry === 'roundRect' && shape.radius && short > 0
+        ? `<a:avLst><a:gd name="adj" fmla="val ${Math.min(50000, Math.round((shape.radius / short) * 100000))}"/></a:avLst>`
+        : '<a:avLst/>';
     return (
       '<p:sp><p:nvSpPr>' +
       `<p:cNvPr id="${id}" name="Shape ${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>` +
       `<p:spPr>${this.xfrm(shape.box)}` +
-      `<a:prstGeom prst="${shape.geometry}"><a:avLst/></a:prstGeom>${fill}<a:ln><a:noFill/></a:ln></p:spPr>` +
+      `<a:prstGeom prst="${shape.geometry}">${avLst}</a:prstGeom>${fill}<a:ln><a:noFill/></a:ln></p:spPr>` +
       '<p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>'
     );
   }

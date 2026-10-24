@@ -4,6 +4,9 @@
  * 浏览器里块级元素的高度是排完版才知道的，而 PPTX 要求每个形状预先写死坐标，
  * 所以这里只能估算：按字号 + 每字宽度估行数，竖向依次堆叠，超出区域再整体压缩。
  * 估得不准也不会出错 —— PowerPoint 的文本框默认不裁剪，最多是行距略松/略紧。
+ *
+ * 导出时页面其实已经在隐藏 iframe 里排好了，块上带着量出来的 rect：
+ * 那就不估了，照量的摆（见 placeMeasured）。估算只留给没有量尺的场合（单测、兜底）。
  */
 import type { Align, Box, OutlineBlock, OutlinePara, OutlineRegion, TableCell } from './slideOutline';
 
@@ -28,11 +31,24 @@ export type PptxShape =
        * 否则文字照原大小画出去，直接压到下一个块身上。
        */
       fontScale?: number;
+      /** false = 不自动换行（量出来本来就是一行的字） */
+      wrap?: boolean;
+      /** 内边距归零：量出来的框就是文字的内容盒，再留边距字就偏了 */
+      tight?: boolean;
     }
   | { kind: 'image'; box: PxBox; src: string; alt: string }
   | { kind: 'table'; box: PxBox; rows: TableCell[][]; size: number; fontScale?: number }
   /** 只有底色/形状的区域背景（<grid> 的 background / shape） */
-  | { kind: 'shape'; box: PxBox; fill?: string; geometry: string };
+  | {
+      kind: 'shape';
+      box: PxBox;
+      fill?: string;
+      geometry: string;
+      /** 底色不透明度（0~1） */
+      alpha?: number;
+      /** 圆角（画布像素）：geometry 为 roundRect 时换算成调整值 */
+      radius?: number;
+    };
 
 export interface LayoutOptions {
   canvas: { width: number; height: number };
@@ -108,6 +124,8 @@ function blockHeight(block: OutlineBlock, region: PxBox, opts: LayoutOptions): n
       return block.rows.length * block.size * rootFontSize * ROW_HEIGHT;
     case 'note':
       return rootFontSize * 1.6;
+    case 'box':
+      return 0;
   }
 }
 
@@ -146,6 +164,117 @@ function blockAlign(block: OutlineBlock): Align {
   return 'ctr';
 }
 
+/** 两个框的交集；不相交给 null */
+function intersect(a: PxBox, b: PxBox): PxBox | null {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  const right = Math.min(a.x + a.w, b.x + b.w);
+  const bottom = Math.min(a.y + a.h, b.y + b.h);
+  // 1px 的线在浮点误差下可能「差一点点不相交」，留半个像素的容差
+  if (right - x < -0.5 || bottom - y < -0.5) return null;
+  return { x, y, w: Math.max(right - x, 0.5), h: Math.max(bottom - y, 0.5) };
+}
+
+/** 图片照原始比例收进框里（object-fit: contain，居中） */
+function containIn(box: PxBox, natural: { width: number; height: number } | null): PxBox {
+  if (!natural || natural.width <= 0 || natural.height <= 0) return box;
+  const scale = Math.min(box.w / natural.width, box.h / natural.height);
+  const w = natural.width * scale;
+  const h = natural.height * scale;
+  return { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h };
+}
+
+/**
+ * 有项目符号的段落：量到的是文字的内容盒，符号挂在它左边（list-style-position: outside）。
+ * 框往左扩出一格放符号，builder 用同样的一格做悬挂缩进。
+ */
+export function bulletStep(para: OutlinePara, rootFontSize: number): number {
+  return para.size * rootFontSize * INDENT_EM;
+}
+
+/** 一行字的文本框余量：PPT 用的字体不是浏览器那一套，字面宽一点，留点空（不换行时只影响对齐基准） */
+const TEXT_SLACK = 0.06;
+
+/**
+ * 量过版面的块：照 rect 摆，不估算、不堆叠。
+ * region 是块所在的格子：文字的余量只能放在格子里面 —— 通栏页脚的字本来就撑满整条，
+ * 再往外放就出了幻灯片。
+ */
+function placeMeasured(block: OutlineBlock, region: PxBox, opts: LayoutOptions): PptxShape | null {
+  const box = toPx(block.rect!, opts.canvas);
+  switch (block.kind) {
+    case 'box':
+      return {
+        kind: 'shape',
+        box,
+        fill: block.fill,
+        alpha: block.alpha !== undefined && block.alpha < 0.999 ? block.alpha : undefined,
+        radius: block.radius || undefined,
+        geometry: block.radius ? 'roundRect' : 'rect',
+      };
+    case 'text': {
+      const para = block.paragraphs[0];
+      let { x, w } = box;
+      // 按对齐方向往外放一点余量，字的落点不动。只给不换行的（一行字）：
+      // 会换行的段落框宽决定在哪儿折行，放宽了就压进内边距、甚至贴到格子边上
+      const slack = block.wrap === false ? w * TEXT_SLACK : 0;
+      const align = para?.align ?? 'l';
+      if (align === 'ctr') x -= slack / 2;
+      else if (align === 'r') x -= slack;
+      w += slack;
+      // 余量收回格子以内（量到的字本身已经出格的，起码不再往外扩）
+      const left = Math.min(box.x, region.x);
+      const right = Math.max(box.x + box.w, region.x + region.w);
+      if (x < left) {
+        w -= left - x;
+        x = left;
+      }
+      if (x + w > right) w = right - x;
+      if (para?.bullet && para.bullet.kind !== 'none') {
+        const step = bulletStep(para, opts.rootFontSize);
+        x -= step;
+        w += step;
+      }
+      return {
+        kind: 'text',
+        box: { x, y: box.y, w, h: box.h },
+        paragraphs: block.paragraphs,
+        fill: block.fill,
+        mono: block.mono,
+        anchor: 't',
+        wrap: block.wrap,
+        tight: true,
+      };
+    }
+    case 'image': {
+      const natural = opts.imageSize(block.src);
+      return {
+        kind: 'image',
+        box: block.fit === 'fill' ? box : containIn(box, natural),
+        src: block.src,
+        alt: block.alt,
+      };
+    }
+    case 'table':
+      return { kind: 'table', box, rows: block.rows, size: block.size };
+    case 'note':
+      return {
+        kind: 'text',
+        box,
+        paragraphs: [
+          {
+            runs: [{ text: block.label, size: 0.5, italic: true, color: '9A9A9A' }],
+            size: 0.5,
+            indent: -1,
+            ordered: false,
+            align: 'ctr',
+          },
+        ],
+        anchor: 'ctr',
+      };
+  }
+}
+
 /** 单个区域 → 形状列表 */
 function layoutRegion(region: OutlineRegion, opts: LayoutOptions): PptxShape[] {
   const box = toPx(region.box, opts.canvas);
@@ -153,9 +282,32 @@ function layoutRegion(region: OutlineRegion, opts: LayoutOptions): PptxShape[] {
 
   // 底色 / 形状：先铺在最底下
   if (region.fill || region.geometry) {
-    shapes.push({ kind: 'shape', box, fill: region.fill, geometry: region.geometry ?? 'rect' });
+    const rounded = !region.geometry && region.radius;
+    shapes.push({
+      kind: 'shape',
+      box,
+      fill: region.fill,
+      geometry: region.geometry ?? (rounded ? 'roundRect' : 'rect'),
+      alpha: region.fillAlpha,
+      radius: rounded ? region.radius : undefined,
+    });
   }
   if (region.blocks.length === 0) return shapes;
+
+  if (region.blocks.every((block) => block.rect)) {
+    for (const block of region.blocks) {
+      const shape = placeMeasured(block, box, opts);
+      if (!shape) continue;
+      // <grid> 是 overflow: hidden：撑出格子的分隔线、底色在预览里被切掉了，PPT 里也得切
+      if (shape.kind === 'shape') {
+        const clipped = intersect(shape.box, box);
+        if (clipped) shapes.push({ ...shape, box: clipped });
+        continue;
+      }
+      shapes.push(shape);
+    }
+    return shapes;
+  }
 
   const gap = opts.rootFontSize * BLOCK_GAP;
   const heights = region.blocks.map((block) => blockHeight(block, box, opts));
@@ -170,6 +322,8 @@ function layoutRegion(region: OutlineRegion, opts: LayoutOptions): PptxShape[] {
   region.blocks.forEach((block, i) => {
     const h = heights[i] * squeeze;
     switch (block.kind) {
+      case 'box':
+        break;
       case 'text':
         shapes.push({
           kind: 'text',

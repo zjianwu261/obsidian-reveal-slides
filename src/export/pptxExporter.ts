@@ -19,6 +19,7 @@ import { collectVaultAssetRefs } from './assetLocalizer';
 import { urlPathToNative } from '../utils/vaultPath';
 import { computedStyleOf, cssColor, notesToLines, parseSlideElement, parseSlideHtml } from './slideOutline';
 import type { OutlineRegion } from './slideOutline';
+import { createDomMeasurer } from './measure';
 import { INLINE_ASSETS } from '../assets';
 import { layoutRegions } from './pptxLayout';
 import { buildPptx } from './pptxBuilder';
@@ -173,6 +174,24 @@ function openStyleFrame(
   return { section, dispose: () => frame.remove() };
 }
 
+/**
+ * 等这一页的图片都加载完（最多等 timeout 毫秒）。
+ * 没写尺寸的图在加载完之前是 0×0，量出来就是「没有这张图」；
+ * 加载失败的不等 —— 它本来也嵌不进 PPT。
+ */
+async function settleImages(section: HTMLElement, timeout = 4000): Promise<void> {
+  const pending = Array.from(section.querySelectorAll('img')).filter((img) => !img.complete);
+  if (pending.length === 0) return;
+  const loads = pending.map(
+    (img) =>
+      new Promise<void>((resolve) => {
+        img.addEventListener('load', () => resolve(), { once: true });
+        img.addEventListener('error', () => resolve(), { once: true });
+      }),
+  );
+  await Promise.race([Promise.all(loads), new Promise((resolve) => window.setTimeout(resolve, timeout))]);
+}
+
 /** 资源 URL → 本地文件路径；不是 vault 资源（远程图片等）返回 null */
 function vaultPathOf(src: string, serverBase: string | undefined): string | null {
   // collectVaultAssetRefs 认 `{serverBase}/vault/...` 与 `app://.../...` 两种形态，
@@ -260,13 +279,26 @@ export async function exportPptx(plugin: RevealPlugin): Promise<void> {
     placeholders: plugin.settings.pptxPlaceholders,
     rootFontSize,
   };
-  let outlines: OutlineRegion[][];
+  //    页面在沙箱里排好了版，顺手量出每一段、每张图的真实位置 ——
+  //    内边距、居中、行高、::before 序号全照预览来，不再按字数估算
+  const outlines: OutlineRegion[][] = [];
   try {
-    outlines = deck.pages.map((page) => {
-      if (!frame) return parseSlideHtml(page.html, parseOptions);
+    await frame?.section.ownerDocument.fonts?.ready;
+    for (const page of deck.pages) {
+      if (!frame) {
+        outlines.push(parseSlideHtml(page.html, parseOptions));
+        continue;
+      }
       frame.section.innerHTML = page.html;
-      return parseSlideElement(frame.section, { ...parseOptions, styleOf: computedStyleOf });
-    });
+      await settleImages(frame.section);
+      outlines.push(
+        parseSlideElement(frame.section, {
+          ...parseOptions,
+          styleOf: computedStyleOf,
+          measure: createDomMeasurer(frame.section),
+        }),
+      );
+    }
   } finally {
     frame?.dispose();
   }

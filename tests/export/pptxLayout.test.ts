@@ -146,3 +146,53 @@ describe('layoutRegions', () => {
     expect(shapes[0].paragraphs[0].align).toBe('ctr');
   });
 });
+
+describe('layoutRegions with measured blocks', () => {
+  it('puts text where it was measured instead of stacking it', () => {
+    const shapes = layoutRegions(
+      [region([{ kind: 'text', paragraphs: [para('甲')], rect: { x: 0.5, y: 0.5, w: 0.25, h: 0.1 }, wrap: false }])],
+      OPTIONS,
+    );
+    const text = shapes.find((shape) => shape.kind === 'text');
+    // 左对齐：只往右放余量，起点不动
+    expect(text?.box.x).toBeCloseTo(960);
+    expect(text?.box.y).toBeCloseTo(540);
+    expect(text?.box.w).toBeGreaterThan(480);
+    expect(text && text.kind === 'text' && text.wrap).toBe(false);
+  });
+
+  it('fits images inside their box by aspect ratio', () => {
+    const shapes = layoutRegions(
+      [region([{ kind: 'image', src: 'a.png', alt: '', width: null, height: null, rect: { x: 0, y: 0, w: 1, h: 1 }, fit: 'contain' }])],
+      { ...OPTIONS, imageSize: () => ({ width: 100, height: 100 }) },
+    );
+    expect(shapes[0].box).toEqual({ x: 420, y: 0, w: 1080, h: 1080 });
+  });
+
+  it('clips decoration boxes to the region (grid is overflow: hidden)', () => {
+    const shapes = layoutRegions(
+      [region([{ kind: 'box', rect: { x: 0, y: 0, w: 1, h: 0.01 }, fill: '000000' }], { box: { x: 0, y: 0, w: 0.5, h: 1 } })],
+      OPTIONS,
+    );
+    expect(shapes[0].box.w).toBeCloseTo(960);
+  });
+
+  it('rounds region corners', () => {
+    const [shape] = layoutRegions([region([], { fill: '064FA1', radius: 10 })], OPTIONS);
+    expect(shape).toMatchObject({ kind: 'shape', geometry: 'roundRect', radius: 10 });
+  });
+});
+
+describe('measured text slack', () => {
+  /* 通栏页脚：字撑满整条，余量不能把框推出幻灯片 */
+  it('never widens text past its region', () => {
+    const centered = { ...para('页脚'), align: 'ctr' as const };
+    const shapes = layoutRegions(
+      [region([{ kind: 'text', paragraphs: [centered], rect: { x: 0.02, y: 0.9, w: 0.96, h: 0.1 }, wrap: true }])],
+      OPTIONS,
+    );
+    const text = shapes.find((shape) => shape.kind === 'text');
+    expect(text?.box.x).toBeGreaterThanOrEqual(0);
+    expect((text?.box.x ?? 0) + (text?.box.w ?? 0)).toBeLessThanOrEqual(1920);
+  });
+});
