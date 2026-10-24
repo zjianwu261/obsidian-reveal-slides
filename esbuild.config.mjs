@@ -1,7 +1,7 @@
 import esbuild from 'esbuild';
 import process from 'process';
 import builtins from 'builtin-modules';
-import { copyFileSync, mkdirSync, writeFileSync, existsSync, readFileSync } from 'fs';
+import { copyFileSync, cpSync, mkdirSync, writeFileSync, existsSync, readFileSync } from 'fs';
 import path from 'path';
 import * as sass from 'sass';
 
@@ -92,12 +92,39 @@ function compileStyles() {
   writeFileSync(path.join(assetsDir, 'reveal-plugin.css'), result.css);
 }
 
+/*
+ * 构建完自动装进本机库的插件目录，省得每次手动拷 dist/。
+ * 目标目录写在 .vault-plugin-dir（不入库，每台机器自己配），也可用环境变量
+ * OBSIDIAN_PLUGIN_DIR 覆盖；都没有就不同步。data.json（用户设置）不动。
+ * 插件目录里放个空的 .hotreload，配合 hot-reload 插件改完即生效。
+ */
+function vaultPluginDir() {
+  if (process.env.OBSIDIAN_PLUGIN_DIR) return process.env.OBSIDIAN_PLUGIN_DIR;
+  if (!existsSync('.vault-plugin-dir')) return null;
+  return readFileSync('.vault-plugin-dir', 'utf8').trim() || null;
+}
+
+function syncToVault() {
+  const target = vaultPluginDir();
+  if (!target) return;
+  if (!existsSync(target)) {
+    console.warn(`[sync] 插件目录不存在，跳过同步：${target}`);
+    return;
+  }
+  for (const file of ['main.js', 'manifest.json', 'styles.css']) {
+    copyFileSync(path.join(distDir, file), path.join(target, file));
+  }
+  cpSync(assetsDir, path.join(target, 'assets'), { recursive: true });
+  console.log(`[sync] 已同步到 ${target}`);
+}
+
 const copyPlugin = {
   name: 'copy-assets',
   setup(build) {
-    build.onEnd(() => {
+    build.onEnd((result) => {
       copyAssets();
       compileStyles();
+      if (result.errors.length === 0) syncToVault();
     });
   },
 };

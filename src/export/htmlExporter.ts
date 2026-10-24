@@ -1,6 +1,10 @@
 /**
  * HTML 独立导出（Task 5.2）：生成单文件 HTML（reveal 资源全部内联，可离线播放），
- * 并把 deck 引用的 vault 本地图片复制到导出目录的 files/ 子目录、改写为相对路径。
+ * 并把 deck 引用的 vault 本地图片复制到 assets/ 子目录、改写为相对路径。
+ *
+ * 每份课件单独一个文件夹（以笔记名命名），整个文件夹拷走就能放：
+ *   <导出目录>/<笔记名>/<笔记名>.html
+ *   <导出目录>/<笔记名>/assets/...
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -14,9 +18,12 @@ import { INLINE_ASSETS } from '../assets';
 import { urlPathToNative } from '../utils/vaultPath';
 import { exportRelativeDir, sanitizeFileName } from './exportPaths';
 
+/** 附件子目录名（相对 HTML 文件） */
+const ASSETS_DIR = 'assets';
+
 /**
  * 收集 deck 各页 html 中的 /vault 资源引用，复制到 filesDir，
- * 返回「原始 URL → files/<basename>」映射；重名文件自动加序号。
+ * 返回「原始 URL → assets/<basename>」映射；重名文件自动加序号。
  */
 function collectAndCopyAssets(
   deck: SlideDeck,
@@ -44,13 +51,17 @@ function collectAndCopyAssets(
       usedNames.add(name);
 
       fs.copyFileSync(sourcePath, path.join(filesDir, name));
-      mapping[ref.url] = `files/${name}`;
+      mapping[ref.url] = `${ASSETS_DIR}/${name}`;
     }
   }
   return mapping;
 }
 
-export async function exportHtml(plugin: RevealPlugin): Promise<void> {
+/**
+ * noteName 为笔记文件名（不含 .md），用作导出文件夹名与 HTML 文件名；
+ * 缺省时退回 deck 标题。
+ */
+export async function exportHtml(plugin: RevealPlugin, noteName?: string): Promise<void> {
   const adapter = plugin.app.vault.adapter;
   if (!(adapter instanceof FileSystemAdapter)) {
     new Notice('reveal-slide-for-obsidian: HTML export requires a filesystem vault');
@@ -60,9 +71,11 @@ export async function exportHtml(plugin: RevealPlugin): Promise<void> {
   // 资源在构建期已内联进 main.js，无需再从插件目录读
   const assets: StandaloneAssets = INLINE_ASSETS;
 
+  const name = sanitizeFileName(noteName || plugin.deck.title || 'slides');
   const exportRelative = exportRelativeDir(plugin.settings.exportDirectory);
-  const exportDir = path.join(basePath, exportRelative);
-  const filesDir = path.join(exportDir, 'files');
+  const deckRelative = `${exportRelative}/${name}`;
+  const exportDir = path.join(basePath, deckRelative);
+  const filesDir = path.join(exportDir, ASSETS_DIR);
   fs.mkdirSync(filesDir, { recursive: true });
 
   // 与管线改写图片 URL 时用的是同一个地址（含顺延后的实际端口）
@@ -78,10 +91,8 @@ export async function exportHtml(plugin: RevealPlugin): Promise<void> {
     })),
   };
 
-  const fileName = `${sanitizeFileName(localizedDeck.title || 'slides')}.html`;
-  const outputPath = path.join(exportDir, fileName);
-  fs.writeFileSync(outputPath, renderStandalonePage(localizedDeck, assets), 'utf8');
+  const fileName = `${name}.html`;
+  fs.writeFileSync(path.join(exportDir, fileName), renderStandalonePage(localizedDeck, assets), 'utf8');
 
-  const vaultRelativeOutput = exportRelative ? `${exportRelative}/${fileName}` : fileName;
-  new Notice(`reveal-slide-for-obsidian: exported to ${vaultRelativeOutput}`);
+  new Notice(`reveal-slide-for-obsidian: exported to ${deckRelative}/${fileName}`);
 }
