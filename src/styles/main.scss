@@ -250,6 +250,18 @@ body.rfo-immersive {
   &.is-active {
     background: var(--background-modifier-active-hover);
   }
+
+  /* 单击选中的那一行 */
+  &.is-selected,
+  &.is-selected:hover {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+
+    .rfo-finder-icon,
+    .rfo-finder-time {
+      color: var(--text-on-accent);
+    }
+  }
 }
 
 .rfo-finder-icon {

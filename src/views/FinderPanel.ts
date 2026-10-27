@@ -14,8 +14,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { shell } from 'electron';
-import { MarkdownView, TFile, setIcon } from 'obsidian';
-import type { App, WorkspaceLeaf } from 'obsidian';
+import { MarkdownView, Notice, TFile, setIcon } from 'obsidian';
+import type { App, Editor, WorkspaceLeaf } from 'obsidian';
 import { clampPanelRatio, ratioFromHeight } from './panelLayout';
 import { abbreviateHome, expandHome, formatTime, sortEntries } from './finderPath';
 import type { FinderSort } from './finderPath';
@@ -41,6 +41,9 @@ interface Entry {
   full: string;
   mtime: number;
 }
+
+/** 库外图片拖起来时带的数据类型：值是图片的绝对路径 */
+const EXTERNAL_DRAG_TYPE = 'application/x-rfo-finder-path';
 
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif', 'heic']);
 
@@ -76,6 +79,8 @@ export class FinderPanel {
   private renderToken = 0;
   /** 上次画的时候预览的是哪篇：没换笔记就不重画，省得打字时列表一直跳回顶上 */
   private renderedNote: string | undefined;
+  /** 单击选中的那一行（绝对路径）；目录一刷新也还选着它 */
+  private selected: string | null = null;
 
   constructor(
     private app: App,
@@ -134,6 +139,10 @@ export class FinderPanel {
     this.iconButton(bar, 'x', 'Close Finder', () => this.handlers.onClose?.());
 
     this.list = this.root.createDiv({ cls: 'rfo-finder-list' });
+    // 捕获阶段听整个窗口：编辑器只认它自己懂的拖拽数据，
+    // 不认识的类型 dragover 不放行，drop 根本不会发生，editor-drop 也就等不到
+    window.addEventListener('dragover', this.onDragOver, true);
+    window.addEventListener('drop', this.onDrop, true);
 
     // 存下来的地址可能已经被删了、改名了：落回笔记所在的文件夹
     const saved = savedPath ? path.resolve(expandHome(savedPath, this.home)) : '';
@@ -346,7 +355,8 @@ export class FinderPanel {
       row.addClass('is-folder');
       row.createSpan({ cls: 'rfo-finder-name', text: entry.name });
       this.renderTime(row, entry);
-      row.addEventListener('click', () => this.navigate(entry.full));
+      this.bindSelect(row, entry);
+      row.addEventListener('dblclick', () => this.navigate(entry.full));
       return;
     }
 
@@ -359,21 +369,115 @@ export class FinderPanel {
     if (!file) row.addClass('is-external');
     row.toggleClass('is-active', file !== null && file.path === this.handlers.note()?.path);
 
-    row.addEventListener('click', (event: MouseEvent) => {
+    this.bindSelect(row, entry);
+    row.addEventListener('dblclick', (event: MouseEvent) => {
       // 库里的在 Obsidian 里开；库外的交给系统默认程序（图片进预览、pdf 进阅读器）
       if (file) void this.targetLeaf(event.metaKey || event.ctrlKey).openFile(file);
       else void shell.openPath(entry.full);
     });
 
     // 库里的文件拖进编辑器就是一行 ![[…]]：配图时从这儿直接拖，不用再去左边找。
-    // 库外的拖不了 —— 要把系统文件拖进来得走 Electron 主进程，插件够不着
-    if (!file) return;
+    if (file) {
+      row.setAttr('draggable', 'true');
+      row.addEventListener('dragstart', (event: DragEvent) => {
+        const drag = (this.app as unknown as { dragManager?: DragManager }).dragManager;
+        if (!drag) return;
+        drag.onDragStart(event, drag.dragFile(event, file));
+      });
+      return;
+    }
+
+    // 库外的图片（下载里刚存的那张）也能拖：放下时先复制进附件文件夹，再插 ![[…]]。
+    // 真正的系统文件拖拽得走 Electron 主进程，插件够不着，所以只带一个路径，落地由 onDrop 接
+    if (!IMAGE_EXTENSIONS.has(extension)) return;
     row.setAttr('draggable', 'true');
     row.addEventListener('dragstart', (event: DragEvent) => {
-      const drag = (this.app as unknown as { dragManager?: DragManager }).dragManager;
-      if (!drag) return;
-      drag.onDragStart(event, drag.dragFile(event, file));
+      if (!event.dataTransfer) return;
+      event.dataTransfer.setData(EXTERNAL_DRAG_TYPE, entry.full);
+      event.dataTransfer.effectAllowed = 'copy';
     });
+  }
+
+  /** 跟系统 Finder 一样：单击只是选中，双击才打开 */
+  private bindSelect(row: HTMLElement, entry: Entry): void {
+    row.toggleClass('is-selected', entry.full === this.selected);
+    row.addEventListener('click', () => {
+      this.selected = entry.full;
+      this.list.findAll('.rfo-finder-entry.is-selected').forEach((el) => el.removeClass('is-selected'));
+      row.addClass('is-selected');
+    });
+  }
+
+  /** 拖的是我们的库外图片、又悬在某个编辑器上：放行，显示成「复制」 */
+  private onDragOver = (event: DragEvent): void => {
+    if (!event.dataTransfer?.types.includes(EXTERNAL_DRAG_TYPE)) return;
+    if (!this.editorAt(event.target)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  };
+
+  /**
+   * 库外图片落进编辑器。几个预览面板各有一个 Finder、都听着，
+   * 谁先接住谁 preventDefault，后面的看到就不管了 —— 否则一张图复制好几份。
+   */
+  private onDrop = (event: DragEvent): void => {
+    if (event.defaultPrevented) return;
+    const source = event.dataTransfer?.getData(EXTERNAL_DRAG_TYPE);
+    if (!source) return;
+    const view = this.editorAt(event.target);
+    if (!view) return;
+    event.preventDefault();
+    // 不让 CodeMirror 再按纯文本插一遍
+    event.stopPropagation();
+
+    const editor = view.editor;
+    const at = this.dropPosition(editor, event);
+    const sourcePath = view.file?.path ?? '';
+    // 这次 drop 被我们截下了，Obsidian 自己不会再发 editor-drop。补发一次：
+    // 附件类插件（转 WebP、按笔记归档）靠它知道新附件是拖进哪篇笔记的，改完名才会回头修链接
+    this.app.workspace.trigger('editor-drop', event, editor, view);
+
+    void this.importAttachment(source, sourcePath).then(
+      (file) => {
+        const link = this.app.fileManager.generateMarkdownLink(file, sourcePath);
+        // generateMarkdownLink 给的是普通链接，图片要嵌进来
+        const embed = link.startsWith('!') ? link : `!${link}`;
+        editor.replaceRange(embed, at);
+        editor.setCursor(editor.offsetToPos(editor.posToOffset(at) + embed.length));
+        editor.focus();
+      },
+      (error: Error) => {
+        new Notice(`reveal-slide-for-obsidian: could not copy image - ${error.message}`);
+      },
+    );
+  };
+
+  /** 鼠标底下是哪个笔记的编辑区；不在编辑区（标题栏、侧栏）就不接 */
+  private editorAt(target: EventTarget | null): MarkdownView | null {
+    if (!(target instanceof Element) || !target.closest('.cm-editor')) return null;
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      const view = leaf.view as MarkdownView;
+      if (view.containerEl.contains(target)) return view;
+    }
+    return null;
+  }
+
+  /** 落点在哪就插在哪；拿不到底层的 CM6 视图就退回光标处 */
+  private dropPosition(editor: Editor, event: DragEvent): ReturnType<Editor['getCursor']> {
+    const cm = (editor as unknown as { cm?: { posAtCoords?(c: { x: number; y: number }): number | null } }).cm;
+    const offset = cm?.posAtCoords?.({ x: event.clientX, y: event.clientY });
+    return typeof offset === 'number' ? editor.offsetToPos(offset) : editor.getCursor();
+  }
+
+  /** 复制进库：路径交给 Obsidian 按「附件存放位置」的设置挑，重名了它会自动加编号 */
+  private async importAttachment(source: string, sourcePath: string): Promise<TFile> {
+    const data = await fs.promises.readFile(source);
+    const target = await this.app.fileManager.getAvailablePathForAttachment(
+      path.basename(source),
+      sourcePath,
+    );
+    const buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+    return this.app.vault.createBinary(target, buffer as ArrayBuffer);
   }
 
   /** 按时间排时，每行右边写上改动时间：不然看不出为什么是这个顺序 */
@@ -412,6 +516,8 @@ export class FinderPanel {
 
   destroy(): void {
     this.renderToken++;
+    window.removeEventListener('dragover', this.onDragOver, true);
+    window.removeEventListener('drop', this.onDrop, true);
     this.watcher?.close();
     this.watcher = null;
     if (this.watchTimer !== null) window.clearTimeout(this.watchTimer);
